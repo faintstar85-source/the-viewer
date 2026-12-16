@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication
 from PIL import Image
 app=QApplication([]);app.setStyle('Fusion')
 with tempfile.TemporaryDirectory() as folder:
-    root=Path(folder);QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    root=Path(folder).resolve();QSettings.setDefaultFormat(QSettings.Format.IniFormat)
     QSettings.setPath(QSettings.Format.IniFormat,QSettings.Scope.UserScope,str(root/'settings'))
     photos=root/'인천세관';photos.mkdir()
     for name,color in [('1.JPG','red'),('2.png','green'),('10.JPEG','blue')]:

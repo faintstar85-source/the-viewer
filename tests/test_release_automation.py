@@ -98,7 +98,7 @@ class TestConfigAndCompliance(unittest.TestCase):
 class TestWindowsPrerequisites(unittest.TestCase):
     def test_missing_korean_messages_use_verified_staged_compiler(self):
         with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp);installed=root/'installed';installed.mkdir()
+            root=Path(temp).resolve();installed=root/'installed';installed.mkdir()
             compiler=installed/'ISCC.exe';compiler.write_bytes(b'compiler')
             (installed/'Default.isl').write_bytes(b'default language')
             with patch('installer_build.pe_machine',return_value=0x8664):
@@ -151,7 +151,7 @@ class FakeGitHub:
 
 class TestCheckedPublication(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.folder=Path(self.temp.name)
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.folder=Path(self.temp.name).resolve()
         notes=release_notes('3.13.41','v3.13.41','viewer.py','viewer.zip','checked change')
         self.plan={'schema':1,'tool_version':'1.5.10','viewer_version':'3.13.41','repo':'example/viewer',
                    'tag':'v3.13.41','title':'The Viewer 3.13.41','notes':notes,'notes_path':str(self.folder/'RELEASE_NOTES.md'),

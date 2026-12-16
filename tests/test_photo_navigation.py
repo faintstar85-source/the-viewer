@@ -37,7 +37,7 @@ def bind(obj,*names):
 class PhotoNavigationTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
-        self.root=Path(self.temp.name);self.folder=self.root/'인천세관';self.folder.mkdir()
+        self.root=Path(self.temp.name).resolve();self.folder=self.root/'인천세관';self.folder.mkdir()
         for name in ('1.JPG','2.png','10.JPEG','3.zip','4.cbz','5.pdf','6.txt'):
             (self.folder/name).write_bytes(b'not read during directory navigation')
         (self.folder/'7').mkdir();(self.folder/'7'/'8.jpg').touch()
