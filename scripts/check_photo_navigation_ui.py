@@ -49,6 +49,11 @@ with tempfile.TemporaryDirectory() as folder:
         assert not window.has_unsaved_changes() and window.preview_dialog.nav_label.text()=='2 / 3'
         assert grid.thumbs[0].toImage().pixelColor(1,1).red()>240
         assert grid.thumbs[2].toImage().pixelColor(1,1).blue()>240
+        if '--capture-grid' in sys.argv:
+            output=Path(__file__).resolve().parents[1]/'build'/'photo-grid.png'
+            output.parent.mkdir(parents=True,exist_ok=True)
+            window.import_progress.dismiss()
+            assert window.grab().save(str(output))
         original_editor=window.preview_dialog
         def click(index):
             grid.reveal(index)
@@ -82,6 +87,10 @@ with tempfile.TemporaryDirectory() as folder:
         window.preview_dialog.view.setFocus()
         QTest.keyClick(window.preview_dialog.view,Qt.Key.Key_Right)
         wait(lambda:ready('10.JPEG'),'keyboard right')
+        window.open_dual_mode('review')
+        wait(lambda:window.dual_mode and not grid.isVisible(),'hide photo list in comparison')
+        window.close_dual_mode(animate=False)
+        wait(lambda:grid.isVisible() and ready('10.JPEG'),'restore list after comparison')
         # A replacement after indexing may not inherit a stale decoded pixmap.
         mixed=root/'변경 시험'
         mixed.mkdir()
@@ -141,3 +150,4 @@ with tempfile.TemporaryDirectory() as folder:
           'first_last_and_single_photo_keep_current':True,'modal_errors':errors,'original_files_unchanged':True},ensure_ascii=False))
     finally:
         window.close();app.processEvents()
+    print(json.dumps(v.photo_navigation_package_selftest(),ensure_ascii=False))

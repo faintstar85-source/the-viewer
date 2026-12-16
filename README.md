@@ -6,7 +6,7 @@ Windows용 PDF·사진 뷰어입니다. 여러 자료의 페이지를 정리하�
 
 ## 문서 기준
 
-이 안내의 현재 소스 기준은 **The Viewer v3.13.48**입니다. 실제 공개된 설치 파일과 배포 버전은 [GitHub Releases](https://github.com/faintstar85-source/the-viewer/releases)에서 확인하세요.
+이 안내의 현재 소스 기준은 **The Viewer v3.13.49**입니다. 실제 공개된 설치 파일과 배포 버전은 [GitHub Releases](https://github.com/faintstar85-source/the-viewer/releases)에서 확인하세요.
 
 일반 사용자는 릴리스에 첨부된 설치 EXE를 사용합니다. 설치 배포본은 Python을 별도로 설치하지 않고 실행할 수 있습니다.
 
@@ -19,6 +19,14 @@ Windows용 PDF·사진 뷰어입니다. 여러 자료의 페이지를 정리하�
 - 사용자는 기존 **정 → 업데이트**에서 새 설치 파일을 확인합니다.
 
 [자동 빌드·배포 상태](https://github.com/faintstar85-source/the-viewer/actions/workflows/release.yml) · [제작자 안내](docs/BUILD_AND_GITHUB.md)
+
+## v3.13.49 변경사항
+
+- 사진 한 장을 열면 같은 폴더의 사진이 오른쪽에 표시됩니다. 사진을 클릭하거나 **← · →**로 이동하세요.
+- 현재 사진에 테두리를 표시하고, 읽는 데 실패한 항목은 따로 표시합니다. 사진을 추가하거나 교체했다면 **↻** 버튼으로 목록을 갱신하세요.
+- **작업 쪽**을 누르면 저장·인쇄할 페이지를 확인할 수 있습니다. 폴더에서 탐색 중인 사진 전체가 작업에 추가되지는 않습니다.
+
+[사진 탐색 안내](docs/PROGRAM_GUIDE.md#같은-폴더-사진-넘기기) · [이번 버전 수정 내역](releases/RELEASE_NOTES_v3.13.49.md)
 
 ## v3.13.48 변경사항
 

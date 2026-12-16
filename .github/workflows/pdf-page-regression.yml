@@ -38,7 +38,15 @@ jobs:
       - name: Check page operations, native drag handlers and photo navigation
         run: python -m unittest discover -s tests -v
       - name: Exercise the photo viewer with Qt and real worker processes
-        run: python scripts/check_photo_navigation_ui.py
+        run: python scripts/check_photo_navigation_ui.py --capture-grid
+      - name: Save a synthetic photo grid for visual review on photo branches
+        if: startsWith(github.ref, 'refs/heads/fix/photo-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: photo-grid-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/photo-grid.png
+          retention-days: 1
+          if-no-files-found: error
 
   windows-test-package:
     if: github.event_name == 'pull_request'

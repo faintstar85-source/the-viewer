@@ -9325,6 +9325,16 @@ def photo_navigation_package_selftest():
             raise ValueError('사진 탐색 작업 프로세스 검사 실패: '+str(rows))
         if [r['neighbors'] for r in rows[:3]]!=expected or rows[-1]['path']!='':
             raise ValueError('작업 프로세스가 사진 외 항목을 선택했습니다.')
+        executable,args=worker_launch('--input-worker')
+        request={'id':5,'mode':'photo_folder','path':str(photos/'2.png')}
+        run=subprocess.run([executable,*args],input=(json.dumps(request)+'\n').encode(),
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90,
+            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        messages=[json.loads(line) for line in run.stdout.splitlines() if line.startswith(b'{')]
+        names=[entry[0] for row in messages for entry in row.get('item',[])]
+        if (run.returncode or names!=['1.JPG','2.png','10.JPEG'] or
+                messages[-1].get('done')!={'index':1,'count':3}):
+            raise ValueError('사진 폴더 작업 프로세스의 정렬 또는 선택 확인 실패')
         host=QWidget();host.resize(640,360);notice=NavigationNotice(host)
         editor=SimpleNamespace(view=SimpleNamespace(viewport=lambda:host),dual_secondary=False,
             page=SimpleNamespace(path=image_source_path(photos/'2.png')),
@@ -9342,7 +9352,7 @@ def photo_navigation_package_selftest():
             if not notice.isHidden():raise ValueError('하단 안내가 자동으로 사라지지 않습니다.')
         finally:
             host.close();host.deleteLater();QApplication.sendPostedEvents(None,QEvent.Type.DeferredDelete)
-    return {'photo_only_natural_order':True,'real_worker_excludes_archives_and_documents':True,
+    return {'photo_folder_worker_index':True,'photo_only_natural_order':True,'real_worker_excludes_archives_and_documents':True,
             'last_photo_has_no_next_import':True,'photo_transition_panel_hidden':True,
             'bottom_notice_click_through_and_auto_hide':True}
 
@@ -10889,6 +10899,7 @@ class PhotoFolderGrid(QAbstractScrollArea):
             self.toggle.setText('작업 쪽' if show else '폴더 사진')
             self.update_label()
         if not visible:self.cancel_target()
+        elif not show and self.task and not self.task[-1]:self.cancel_task()
         if show:self.schedule()
 
     def toggle_page(self):
@@ -10960,7 +10971,10 @@ class PhotoFolderGrid(QAbstractScrollArea):
         editor=self.owner.preview_dialog
         if editor and not editor.closed:editor.update_navigation()
         steps,self.pending_steps=self.pending_steps,0
-        if steps and self.active():self.choose(max(0,min(len(entries)-1,index+steps)))
+        if steps and self.active():
+            target=max(0,min(len(entries)-1,index+steps))
+            if target==index:self.owner.show_navigation_notice('더 이상 읽을 파일이 없습니다.')
+            else:self.choose(target)
         self.schedule()
 
     def reset(self):
@@ -11003,7 +11017,9 @@ class PhotoFolderGrid(QAbstractScrollArea):
         if self.scanning:
             self.pending_steps+=1 if direction>0 else -1
             return True
-        if not self.entries:return False
+        if not self.entries:
+            self.owner.show_navigation_notice('↻ 버튼으로 사진 목록을 다시 확인하세요.')
+            return True
         origin=self.current if self.target is None else self.target
         index=photo_step(len(self.entries),origin,direction,self.failed)
         if index is None:
@@ -11069,6 +11085,7 @@ class PhotoFolderGrid(QAbstractScrollArea):
         if not self.active():return
         if switching:self.target=None
         if error or pix.isNull():
+            self.thumbs.pop(index,None)
             self.failed.add(index)
             if switching:self.owner.show_navigation_notice('사진을 읽지 못했습니다. 현재 사진을 유지합니다.')
         else:
@@ -11084,9 +11101,13 @@ class PhotoFolderGrid(QAbstractScrollArea):
 
     def layout_grid(self):
         width=max(1,self.viewport().width())
-        self.columns=max(1,width//max(125,min(260,self.owner.card_size)))
+        # Even a very tall or wide viewport must fit in the cache. Otherwise
+        # each completion can evict another visible card and queue it again.
+        self.columns=min(10,max(1,width//max(125,min(260,self.owner.card_size))))
         self.cell_width=width//self.columns
-        self.row_height=max(126,min(216,round(self.cell_width*.70)+34))
+        available_rows=self.CACHE_LIMIT//self.columns-3
+        self.row_height=max(126,min(216,round(self.cell_width*.70)+34),
+                            math.ceil(self.viewport().height()/available_rows))
         rows=(len(self.entries)+self.columns-1)//self.columns
         bar=self.verticalScrollBar()
         bar.setPageStep(self.viewport().height())
@@ -17857,6 +17878,7 @@ class Window(QMainWindow):
 
     def navigation_context(self):
         origin=self.navigation_origin();library=self.browse_books
+        if getattr(self,'photo_folder',None) and self.photo_folder.matches_document():return origin,False,None
         if library and origin and any(os.path.normcase(path)==os.path.normcase(origin) for path in library.get('paths',[])):
             return origin,True,library
         return origin,self.browse_containers or bool(origin and Path(origin).is_dir()),None
@@ -17868,6 +17890,7 @@ class Window(QMainWindow):
     def can_browse_photo_files(self):
         if (len(self.pages)!=1 or self.dual_mode or self.book_mode or self.pending_import or
                 self.imports or self.import_cancelling):return False
+        if getattr(self,'photo_folder',None) and self.photo_folder.matches_document():return True
         origin=self.navigation_origin()
         return bool(origin and Path(origin).suffix.lower() in IMAGE_EXTENSIONS and not Path(origin).is_dir())
 
@@ -17943,6 +17966,7 @@ class Window(QMainWindow):
         page=PageRef(source,0,source_path=path,source_number=0,input_path=path)
         key=self.reading_renderer.page_key(page)
         if not key or list(key[2:4])!=value['stamp']:
+            folder.thumbs.pop(index,None)
             folder.failed.add(index)
             self.show_navigation_notice('원본이 변경되었습니다. ↻ 버튼으로 다시 확인하세요.')
             return
@@ -18779,6 +18803,7 @@ class Window(QMainWindow):
         self.replacement_paths=None;self.replacement_navigation_mode=None
         self.replacement_books=None
         self.clear_pending=False;self.clear_timer.stop();self.update_action_states()
+        self.photo_folder.sync_panel()
 
     def clear(self,*,replacing=False):
         if self.page_batch_job is not None:

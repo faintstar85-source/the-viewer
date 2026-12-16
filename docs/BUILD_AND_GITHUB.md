@@ -22,6 +22,12 @@ ChatGPT의 GitHub 연결로 이 파일들을 직접 수정할 수 있습니다. 
 
 Inno Setup은 Windows 실행 환경의 `ISCC.exe`를 자동 탐색합니다. 필수 자료나 검사가 빠지면 배포를 중단합니다. Office 엔진은 기존 기본값처럼 동봉하지 않으며, 사용자 PC에 설치된 LibreOffice를 사용합니다.
 
+## 사진 탐색 검사와 임시 파일
+
+Windows 검사에서 Qt와 실제 작업 프로세스로 썸네일 선택, 연속 이동, 500장 폴더, 파일 삭제·손상, 작업 쪽 분리를 시험합니다. 패키지 검사에서는 폴더 목록을 읽는 프로세스가 처음 연 사진의 위치와 파일명 순서를 유지하는지 확인합니다.
+
+Actions에서 작업 간 전달에 쓰는 설치 파일 묶음과 PR 시험용 설치 파일은 1일간 보관합니다. 진단 자료는 기존 14일 설정을 유지합니다. 정식 설치 파일은 [GitHub Releases](https://github.com/faintstar85-source/the-viewer/releases)에서 받습니다.
+
 ## 상태 확인과 재시도
 
 [자동 배포 상태](https://github.com/faintstar85-source/the-viewer/actions/workflows/release.yml)에서 실행 결과와 실패 단계를 확인합니다. 실패 시 빌드·배포 진단 기록이 Actions 첨부자료로 남습니다.
