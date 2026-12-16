@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""The Viewer (정) 3.13.41 — PDFium 기반 / LGPL Qt 배포 구성.
+"""The Viewer (정) 3.13.49 — PDFium 기반 / LGPL Qt 배포 구성.
 PDF·그림·ZIP/CBZ·텍스트·PSD·DXF·HWP/HWPX를 읽고 페이지를 검토합니다.
 Office 문서는 동봉 또는 설치된 LibreOffice가 있는 경우 PDF로 변환합니다.
 DWG·AI·EPS·PS 변환은 이 빌드에서 제외했습니다.
@@ -291,7 +291,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 
 APP_NAME = 'The Viewer (정)'
-APP_VERSION = '3.13.48'
+APP_VERSION = '3.13.49'
 ENGINE_PROFILE = 'permissive-pdf'
 OFFICE_BUNDLED = False
 BLOG_URL = 'https://blog.naver.com/faintstar'
@@ -1522,6 +1522,45 @@ def discover_input_pages(path,emit,progress=None,images_only=False,directory=Non
     return {'count':page_count,'errors':errors,'done':total,'total':total}
 
 
+def scan_photo_folder(path, emit):
+    """List one directory in a worker. Never open or decode any image here."""
+    current=Path(path)
+    entries=[]
+    with os.scandir(current.parent) as children:
+        for child in children:
+            if Path(child.name).suffix.lower() not in IMAGE_EXTENSIONS:continue
+            try:
+                if not child.is_file(follow_symlinks=False):continue
+                stamp=child.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            entries.append((child.name,stamp.st_size,stamp.st_mtime_ns))
+    entries.sort(key=lambda e:(natural_path_key(e[0]),e[0]))
+    index=next((i for i,e in enumerate(entries) if e[0]==current.name),None)
+    if index is None:
+        index=next((i for i,e in enumerate(entries)
+                    if os.path.normcase(e[0])==os.path.normcase(current.name)),None)
+    if index is None:
+        raise ValueError('현재 사진을 폴더에서 찾지 못했습니다.')
+    for start in range(0,len(entries),256):
+        emit(entries[start:start+256])
+    return {'count':len(entries),'index':index}
+
+
+def photo_step(count,current,direction,failed):
+    """Skip known failures, but never wrap or cross the directory boundary."""
+    step=1 if direction>0 else -1
+    return next((i for i in range(current+step,count if step>0 else -1,step)
+                 if i not in failed),None)
+
+
+def photo_rows(count,columns,row_height,offset,height):
+    """Half-open range of visible cards and one guard row either side."""
+    first=max(0,offset//row_height-1)*columns
+    last=((offset+height+row_height-1)//row_height+1)*columns
+    return range(min(first,count),min(last,count))
+
+
 def input_worker():
     def send(data):
         sys.stdout.buffer.write((json.dumps(data,ensure_ascii=True)+'\n').encode('ascii'));sys.stdout.buffer.flush()
@@ -1531,7 +1570,8 @@ def input_worker():
             job=json.loads(line)
             emit=lambda data:send({'id':job['id'],'item':data})
             progress=lambda data:send({'id':job['id'],'progress':data})
-            if job.get('mode')=='convert':result=import_input_pages(job['path'],job['directory'],emit,progress)
+            if job.get('mode')=='photo_folder':result=scan_photo_folder(job['path'],emit)
+            elif job.get('mode')=='convert':result=import_input_pages(job['path'],job['directory'],emit,progress)
             else:result=discover_input_pages(job['path'],emit,progress,directory=job.get('directory'),text_options=job.get('text_options'),text_encoding=job.get('text_encoding','auto'))
             send({'id':job['id'],'done':result})
         except Exception as exc:send({'id':job.get('id'),'done':{'count':0,'errors':[str(exc)]}})
@@ -5624,9 +5664,9 @@ class InputBackend(QObject):
         self.proc.errorOccurred.connect(self.failed)
         self.proc.finished.connect(self.process_finished)
 
-    def start(self,token,path,directory,text_options=None,text_encoding='auto'):
+    def start(self,token,path,directory,text_options=None,text_encoding='auto',mode='discover'):
         if self.cancelling is not None:raise RuntimeError('읽기 프로세스 종료를 기다리는 중입니다.')
-        self.active={'id':token,'path':path,'directory':str(directory),'text_options':text_options,'text_encoding':text_encoding}
+        self.active={'id':token,'path':path,'directory':str(directory),'text_options':text_options,'text_encoding':text_encoding,'mode':mode}
         if self.proc.state()==QProcess.ProcessState.Running:self.send_job()
         else:
             self.buffer=b''
@@ -6063,6 +6103,8 @@ class ReadingRenderScheduler(QObject):
         for engine in self.engines():
             engine.render_paused=paused
             if not paused and not self.closing:engine.pump()
+        if not paused and not self.closing and hasattr(self.owner,'photo_folder'):
+            self.owner.photo_folder.schedule()
 
     def cancel_prefetch(self,keep_keys=()):
         keep=set(keep_keys)
@@ -9260,7 +9302,7 @@ def photo_navigation_package_selftest():
     from PIL import Image
     from PySide6.QtCore import QEventLoop
     with tempfile.TemporaryDirectory(prefix='viewer_photo_navigation_') as folder:
-        root=Path(folder);photos=root/'photos';photos.mkdir()
+        root=Path(folder).resolve();photos=root/'photos';photos.mkdir()
         for name in ('1.JPG','2.png','10.JPEG'):Image.new('RGB',(24,18),'navy').save(photos/name)
         for path in (photos/'3.zip',photos/'4.cbz',photos/'5.pdf',photos/'6.txt',root/'photos.zip'):
             path.write_bytes(b'not an image; navigation must not import this file')
@@ -10759,6 +10801,374 @@ class DualPullHandle(QToolButton):
         super().mouseReleaseEvent(event)
 
 
+class PhotoFolderGrid(QAbstractScrollArea):
+    """A browsing surface, never a document. Only the chosen photo becomes a PageRef."""
+    THUMB_SIDE=240
+    CACHE_LIMIT=96
+
+    def __init__(self,owner,host):
+        super().__init__(host)
+        self.owner=owner
+        self.host=host
+        self.uid=None
+        self.entries=[]
+        self.current=0
+        self.target=None
+        self.pending_steps=0
+        self.failed=set()
+        self.thumbs=OrderedDict()
+        self.serial=0
+        self.scanning=False
+        self.staging=[]
+        self.task=None
+        self.columns=1
+        self.cell_width=180
+        self.row_height=162
+        self.page_view=False
+        self.scanner=InputBackend(self)
+        self.scanner.itemReady.connect(self.receive_entries)
+        self.scanner.completed.connect(self.finish_scan)
+        self.scanner.cancelled.connect(self.start_scan)
+        self.scan_timeout=QTimer(self)
+        self.scan_timeout.setSingleShot(True)
+        self.scan_timeout.timeout.connect(self.scan_expired)
+        self.timer=QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.load_next)
+        self.deadline=QTimer(self)
+        self.deadline.setSingleShot(True)
+        self.deadline.timeout.connect(self.expired)
+        owner.image_backend.preview.connect(self.decoded)
+        self.setFrameShape(QAbstractScrollArea.Shape.NoFrame)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.verticalScrollBar().valueChanged.connect(self.scrolled)
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName('같은 폴더 사진 목록')
+        self.bar=QWidget(host)
+        self.bar.setObjectName('photoFolderBar')
+        self.bar.setStyleSheet('QWidget#photoFolderBar{background:#242e40;} QLabel{color:#d9e3f6;} '
+            'QToolButton{color:#eef4ff;background:#354359;border:1px solid #52647f;border-radius:4px;padding:4px 6px;} '
+            'QToolButton:hover{background:#536580;} QToolButton:disabled{color:#8999af;}')
+        row=QHBoxLayout(self.bar)
+        row.setContentsMargins(8,5,8,5)
+        self.label=QLabel()
+        self.label.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
+        row.addWidget(self.label,1)
+        self.reload_button=QToolButton()
+        self.reload_button.setText('↻')
+        self.reload_button.setAccessibleName('사진 목록 새로고침')
+        self.reload_button.setToolTip('현재 폴더 다시 읽기')
+        self.reload_button.clicked.connect(self.rescan)
+        row.addWidget(self.reload_button)
+        self.toggle=QToolButton()
+        self.toggle.clicked.connect(self.toggle_page)
+        row.addWidget(self.toggle)
+        layout=host.layout()
+        layout.insertWidget(layout.indexOf(host.body),self.bar)
+        layout.insertWidget(layout.indexOf(host.body),self,1)
+        self.hide()
+        self.bar.hide()
+
+    def matches_document(self):
+        return bool(self.uid and len(self.owner.pages)==1 and self.owner.pages[0].uid==self.uid)
+
+    def active(self):
+        w=self.owner
+        return (self.matches_document() and not w.dual_mode and not w.book_mode and
+                not w.closing and not w.clear_pending and not w.imports and
+                not w.pending_import and not w.import_cancelling)
+
+    def sync_panel(self):
+        visible=self.matches_document() and not self.owner.dual_mode and not self.owner.closing
+        show=visible and not self.page_view and not self.host.number_toggle.isChecked()
+        self.bar.setVisible(visible)
+        self.host.body.setVisible(not show)
+        self.setVisible(show)
+        if visible:
+            self.toggle.setText('작업 쪽' if show else '폴더 사진')
+            self.update_label()
+        if not visible:self.cancel_target()
+        if show:self.schedule()
+
+    def toggle_page(self):
+        self.page_view=self.isVisible()
+        if self.host.number_toggle.isChecked():self.host.number_toggle.setChecked(False)
+        self.sync_panel()
+        self.owner.focus_content()
+
+    def update_label(self):
+        total=len(self.entries)
+        if self.scanning:text='폴더 확인 중…'
+        elif not total:text='목록 확인 실패'
+        else:
+            index=self.target if self.target is not None else self.current
+            text=('읽는 중 ' if self.target is not None else '폴더 사진 ')+f'{index+1:,} / {total:,}'
+        self.label.setText(text)
+        self.reload_button.setEnabled(not self.scanning)
+
+    def start(self,page):
+        self.reset()
+        self.uid=page.uid
+        self.path=Path(page.input_path)
+        self.rescan()
+
+    def rescan(self):
+        if not self.matches_document() or self.owner.closing:return
+        self.cancel_target()
+        self.serial+=1
+        self.staging=[]
+        self.entries=[]
+        self.failed.clear()
+        self.thumbs.clear()
+        self.scanning=True
+        self.sync_panel()
+        self.layout_grid()
+        if self.scanner.active:self.scanner.cancel(self.scanner.active['id'])
+        else:self.start_scan()
+
+    def start_scan(self,*_args):
+        if not self.scanning or self.scanner.cancelling is not None or self.scanner.active:return
+        self.scan_timeout.start(30000)
+        self.scanner.start(self.serial,str(self.path),'',mode='photo_folder')
+
+    def scan_expired(self):
+        if not self.scanning:return
+        self.finish_scan(self.serial,{'errors':['폴더 확인 시간이 초과되었습니다.']})
+        if self.scanner.active:self.scanner.cancel(self.serial)
+
+    def receive_entries(self,token,chunk):
+        if self.scanning and token==self.serial:self.staging.extend(chunk)
+
+    def finish_scan(self,token,result):
+        if token!=self.serial or not self.scanning:return
+        self.scan_timeout.stop()
+        self.scanning=False
+        entries,self.staging=self.staging,[]
+        if not self.matches_document() or self.owner.closing:return
+        index=result.get('index',-1)
+        if result.get('errors') or not (0<=index<len(entries)==result.get('count')):
+            self.pending_steps=0
+            self.update_label()
+            self.owner.show_navigation_notice('사진 목록을 확인하지 못했습니다. ↻ 버튼으로 다시 시도하세요.')
+            return
+        self.entries=entries
+        self.current=index
+        self.update_label()
+        self.layout_grid()
+        self.reveal(index,center=True)
+        editor=self.owner.preview_dialog
+        if editor and not editor.closed:editor.update_navigation()
+        steps,self.pending_steps=self.pending_steps,0
+        if steps and self.active():self.choose(max(0,min(len(entries)-1,index+steps)))
+        self.schedule()
+
+    def reset(self):
+        self.uid=None
+        self.scanning=False
+        self.serial+=1
+        self.scan_timeout.stop()
+        if self.scanner.active:self.scanner.cancel(self.scanner.active['id'])
+        self.cancel_target()
+        self.page_view=False
+        self.staging=[]
+        self.entries=[]
+        self.current=0
+        self.failed.clear()
+        self.thumbs.clear()
+        self.sync_panel()
+
+    def shutdown(self):
+        self.reset()
+        self.scanner.stop()
+
+    def cancel_task(self):
+        self.deadline.stop()
+        if self.task is None:return
+        token=self.task[0]
+        self.task=None
+        engine=self.owner.image_backend
+        engine.jobs=[j for j in engine.jobs if j['token']!=token]
+        if engine.active and engine.active['token']==token:
+            self.owner.reading_renderer.discard_active(engine)
+
+    def cancel_target(self):
+        self.timer.stop()
+        self.cancel_task()
+        self.target=None
+        self.pending_steps=0
+        self.viewport().update()
+
+    def step(self,direction):
+        if self.scanning:
+            self.pending_steps+=1 if direction>0 else -1
+            return True
+        if not self.entries:return False
+        origin=self.current if self.target is None else self.target
+        index=photo_step(len(self.entries),origin,direction,self.failed)
+        if index is None:
+            self.owner.show_navigation_notice('더 이상 읽을 파일이 없습니다.')
+        else:self.choose(index)
+        return True
+
+    def choose(self,index):
+        if not self.active() or not 0<=index<len(self.entries):return
+        if self.owner.page_batch_job or self.owner.page_number_session or self.owner.canvas.dragging:return
+        self.cancel_target()
+        self.reveal(index)
+        if index in self.failed:
+            self.owner.show_navigation_notice('읽을 수 없는 사진입니다. 파일 확인 후 ↻ 버튼을 누르세요.')
+        elif index!=self.current:
+            self.target=index
+        self.update_label()
+        self.schedule()
+
+    def schedule(self):
+        if self.active() and self.entries and not self.timer.isActive() and not self.task:
+            self.timer.start(32 if self.target is not None else 5)
+
+    def load_next(self):
+        if not self.active() or self.task or not self.entries:return
+        w=self.owner
+        editor=w.preview_dialog
+        if not editor or editor.closed:return
+        switching=self.target is not None
+        if switching:
+            index=self.target
+            viewport=editor.view.viewport()
+            side=min(IMAGE_PREVIEW_MAX_SIDE,max(256,math.ceil(
+                max(viewport.width(),viewport.height())*viewport.devicePixelRatioF()/64)*64))
+        else:
+            if not self.isVisible() or w.image_backend.render_paused:return
+            candidates=[i for i in self.visible_indices() if i not in self.thumbs and i not in self.failed]
+            if not candidates:return
+            index=min(candidates,key=lambda i:abs(i-self.current))
+            side=self.THUMB_SIDE
+        name,size,mtime=self.entries[index]
+        path=str(self.path.parent/name)
+        source=image_source_path(path,info={'file':path,'stamp':[size,mtime]})
+        token=w.next_preview_token()
+        self.task=(token,index,source,side,switching)
+        self.deadline.start(20000)
+        # Positive preview tokens are unique across both views. The scheduler uses negative ones.
+        w.image_backend.request('preview',source,0,token=token,priority=switching,max_side=side)
+
+    def expired(self):
+        if self.task is None:return
+        token=self.task[0]
+        task=self.task
+        self.cancel_task()
+        self.task=task
+        self.decoded(token,QPixmap(),'사진 읽기 시간 초과')
+
+    def decoded(self,token,pix,error):
+        if not self.task or self.task[0]!=token:return
+        _,index,source,side,switching=self.task
+        self.deadline.stop()
+        self.task=None
+        if not self.active():return
+        if switching:self.target=None
+        if error or pix.isNull():
+            self.failed.add(index)
+            if switching:self.owner.show_navigation_notice('사진을 읽지 못했습니다. 현재 사진을 유지합니다.')
+        else:
+            self.thumbs[index]=pix.scaled(self.THUMB_SIDE,self.THUMB_SIDE,Qt.AspectRatioMode.KeepAspectRatio,
+                                          Qt.TransformationMode.SmoothTransformation) if switching else pix
+            self.thumbs.move_to_end(index)
+            while len(self.thumbs)>self.CACHE_LIMIT:self.thumbs.popitem(last=False)
+            if switching:
+                self.owner.apply_folder_photo(index,source,pix,side)
+        self.update_label()
+        self.viewport().update()
+        self.schedule()
+
+    def layout_grid(self):
+        width=max(1,self.viewport().width())
+        self.columns=max(1,width//max(125,min(260,self.owner.card_size)))
+        self.cell_width=width//self.columns
+        self.row_height=max(126,min(216,round(self.cell_width*.70)+34))
+        rows=(len(self.entries)+self.columns-1)//self.columns
+        bar=self.verticalScrollBar()
+        bar.setPageStep(self.viewport().height())
+        bar.setSingleStep(max(1,self.row_height//3))
+        bar.setRange(0,max(0,rows*self.row_height-self.viewport().height()))
+        self.viewport().update()
+        self.schedule()
+
+    def visible_indices(self):
+        return photo_rows(len(self.entries),self.columns,self.row_height,
+                          self.verticalScrollBar().value(),self.viewport().height())
+
+    def card_rect(self,index):
+        return QRect(index%self.columns*self.cell_width,
+                     index//self.columns*self.row_height-self.verticalScrollBar().value(),
+                     self.cell_width,self.row_height).adjusted(5,5,-5,-5)
+
+    def reveal(self,index,center=False):
+        bar=self.verticalScrollBar()
+        rect=self.card_rect(index)
+        height=self.viewport().height()
+        if center:bar.setValue(bar.value()+rect.center().y()-height//2)
+        elif rect.top()<0:bar.setValue(bar.value()+rect.top()-5)
+        elif rect.bottom()>=height:bar.setValue(bar.value()+rect.bottom()+6-height)
+
+    def scrolled(self,*_args):
+        if self.task and not self.task[-1] and self.task[1] not in self.visible_indices():
+            self.cancel_task()
+        self.viewport().update()
+        self.schedule()
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        self.layout_grid()
+        if self.entries:self.reveal(self.current if self.target is None else self.target)
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        self.layout_grid()
+        if self.entries:self.reveal(self.current)
+
+    def mousePressEvent(self,event):
+        if event.button()!=Qt.MouseButton.LeftButton:return
+        point=event.position().toPoint()
+        index=(point.y()+self.verticalScrollBar().value())//self.row_height*self.columns+point.x()//max(1,self.cell_width)
+        if 0<=index<len(self.entries) and self.card_rect(index).contains(point):
+            self.choose(index)
+            if self.owner.preview_dialog:self.owner.preview_dialog.view.setFocus()
+            event.accept()
+
+    def paintEvent(self,event):
+        p=QPainter(self.viewport())
+        dark=self.owner.dark
+        p.fillRect(self.viewport().rect(),QColor('#171d28' if dark else '#eef1f6'))
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        metrics=p.fontMetrics()
+        for index in self.visible_indices():
+            card=self.card_rect(index)
+            if not card.intersects(event.rect()):continue
+            selected=index==self.current
+            pending=index==self.target
+            p.setBrush(QColor(('#3d2938' if dark else '#ffe8ec') if selected else ('#262f40' if dark else '#ffffff')))
+            color='#ff728f' if selected else '#f7bd57' if pending else ('#394459' if dark else '#c8d1de')
+            p.setPen(QPen(QColor(color),2 if selected or pending else 1))
+            p.drawRoundedRect(card,6,6)
+            area=card.adjusted(6,6,-6,-25)
+            pix=self.thumbs.get(index)
+            if pix is not None:
+                self.thumbs.move_to_end(index)
+                target=QRect(QPoint(),pix.size().scaled(area.size(),Qt.AspectRatioMode.KeepAspectRatio))
+                target.moveCenter(area.center())
+                p.drawPixmap(target,pix)
+            else:
+                p.setPen(QColor('#fa7891' if index in self.failed else '#8896ad'))
+                p.drawText(area,Qt.AlignmentFlag.AlignCenter,'읽기 실패' if index in self.failed else '…')
+            p.setPen(QColor('#f2f6ff' if dark else '#283546'))
+            text=metrics.elidedText(self.entries[index][0],Qt.TextElideMode.ElideMiddle,area.width())
+            p.drawText(QRect(area.left(),area.bottom()+1,area.width(),24),Qt.AlignmentFlag.AlignCenter,text)
+        p.end()
+
+
 class ThumbnailCompareHost(QWidget):
     """A full-size curtain slides over the thumbnail body, without squashing pages."""
     def __init__(self,owner,canvas,parent):
@@ -10825,6 +11235,7 @@ class ThumbnailCompareHost(QWidget):
         self.curtain.hide()
 
     def sync_modes(self):
+        if hasattr(self.owner,'photo_folder'):self.owner.photo_folder.sync_panel()
         kind=getattr(self.owner,'dual_kind','review');book=kind=='book'
         self.mode_button.setText('1|2' if book else 'A|A')
         label='두 장 모드' if book else '검토 모드'
@@ -13474,7 +13885,10 @@ class PreviewDialog(QDialog):
         if not committing and (self.format_dirty or (self.inline_text.isVisible() and self.backdrop_token is not None and not self.text_move_mode)):return
         if error:
             self.requested_side=0  # 다음 확대/더블클릭에서 원본 읽기를 다시 시도할 수 있게 한다.
-            if not committing:QMessageBox.warning(self, '크게 보기', error)
+            if (not committing and is_image_source(self.page.path) and len(self.owner.pages)==1
+                    and Path(self.page.input_path).suffix.lower() in IMAGE_EXTENSIONS and self.mode=='pan'):
+                self.owner.show_navigation_notice('사진을 읽지 못했습니다. 다른 사진을 선택하세요.')
+            elif not committing:QMessageBox.warning(self, '크게 보기', error)
         else:
             self.preview_ready=True
             self.set_reading_image(pix)
@@ -14108,7 +14522,10 @@ class PreviewDialog(QDialog):
         self.nav_next.setVisible(visible and not (book and not self.dual_secondary))
         if not self.nav_scrubbing and self.nav_target_uid is None:self.nav_display_index=self.navigation_index()
         unit='항목' if any(p.is_document_card for p in self.owner.pages) else '장'
-        self.nav_label.set_count(len(self.navigation_pages()),self.navigation_index(),unit)
+        folder=getattr(self.owner,'photo_folder',None)
+        if folder is not None and folder.active() and folder.entries:
+            self.nav_label.set_count(len(folder.entries),folder.current)
+        else:self.nav_label.set_count(len(self.navigation_pages()),self.navigation_index(),unit)
         if self.page.is_document_card:
             self.nav_label.setText(self.nav_label.text()+f' · {self.page.document_kind} {self.page.document_pages:,}쪽');self.nav_label.place()
         self.nav_previous.update();self.nav_next.update()
@@ -16837,6 +17254,7 @@ class Window(QMainWindow):
         preview_layout.addWidget(self.preview_splitter)
         self.preview_splitter.addWidget(self.empty_preview)
         self.thumbnail_host=ThumbnailCompareHost(self,self.canvas,self.splitter)
+        self.photo_folder=PhotoFolderGrid(self,self.thumbnail_host)
         self.splitter.addWidget(self.preview_host);self.splitter.addWidget(self.thumbnail_host)
         self.compare_divider=self.splitter.handle(1)
         self.splitter.setSizes(self.preview_split_sizes)
@@ -16941,7 +17359,7 @@ class Window(QMainWindow):
             self.preview_split_sizes=sizes
 
     def focus_content(self):
-        if not self.thumbnails_collapsed and self.canvas.isEnabled():self.canvas.setFocus();return
+        if self.canvas.isVisible() and self.canvas.isEnabled():self.canvas.setFocus();return
         editor=self.preview_dialog
         if editor is not None and not editor.closed:editor.view.setFocus()
         else:self.empty_preview.setFocus()
@@ -17132,6 +17550,7 @@ class Window(QMainWindow):
         self.future.clear()
 
     def refresh(self):
+        if self.photo_folder.uid and not self.photo_folder.matches_document():self.photo_folder.reset()
         if hasattr(self,'pdf_search'):self.pdf_search.changed()
         self.update_action_states()
         self.canvas.setEnabled(bool(self.pages) and not self.clear_pending and self.page_batch_job is None)
@@ -17490,6 +17909,8 @@ class Window(QMainWindow):
 
     def navigate_sibling(self,direction):
         if self.closing or self.clear_pending or self.navigation_request is not None:return
+        folder=getattr(self,'photo_folder',None)
+        if folder is not None and folder.active() and folder.step(direction):return
         origin,containers,library=self.navigation_context()
         if not origin:return
         if self.neighbor_ready and not self.neighbor_error and self.neighbor_key==self.navigation_context_key():
@@ -17509,6 +17930,59 @@ class Window(QMainWindow):
         if self.closing or self.clear_pending or self.navigation_origin()!=pending[1]:return
         if path and not error:self.replace_inputs([path],navigation_mode=pending[3],navigation_books=pending[4]);return
         self.show_navigation_notice(error or '더 이상 읽을 파일이 없습니다.')
+
+    def apply_folder_photo(self,index,source,pix,side):
+        """Commit a successfully decoded single image without closing the preview."""
+        folder=self.photo_folder
+        editor=self.preview_dialog
+        if (not folder.active() or not editor or editor.closed or self.page_batch_job or
+                self.page_number_session or self.canvas.dragging or self.translation_busy or
+                self.hangul_waiting or self.translation_waiting or QApplication.activeModalWidget()):return
+        value=image_source_info(source)
+        path=value['file']
+        page=PageRef(source,0,source_path=path,source_number=0,input_path=path)
+        key=self.reading_renderer.page_key(page)
+        if not key or list(key[2:4])!=value['stamp']:
+            folder.failed.add(index)
+            self.show_navigation_notice('원본이 변경되었습니다. ↻ 버튼으로 다시 확인하세요.')
+            return
+        # Multi-frame TIFFs need normal frame discovery. Edits keep the normal save/cancel dialog.
+        if (Path(path).suffix.lower() in ('.tif','.tiff') or self.has_unsaved_changes() or
+                not is_image_source(editor.page.path) or editor.mode!='pan' or editor.busy or
+                editor.paste_queue or editor.has_pending_move() or editor.bulk_restore is not None or
+                editor.pending_bundle is not None or editor.format_commit is not None):
+            self.replace_inputs([path],navigation_mode=False)
+            return
+        self.invalidate_neighbor_names()
+        self.navigation_token+=1
+        self.navigation_request=None
+        self.pending_open_layout=None
+        self.open_layout_timer.stop()
+        self.pages=[page]
+        self.browse_path=self.original_path=path
+        self.revision_directory=self.last_saved_path=self.last_save_error_path=None
+        self.last_save_error=''
+        self.history=[PageState([],None)]
+        self.future.clear()
+        self.exported_revisions.clear()
+        self.clean_page_orders={(),self.page_order()}
+        self.pristine_pages=set(self.page_order())
+        self.canvas.selected={page.uid}
+        self.canvas.anchor=page.uid
+        self.canvas.selection_order=[page.uid]
+        self.thumbs.clear()
+        self.thumb_errors.clear()
+        self.requested.clear()
+        self.large_thumbs_requested.clear()
+        folder.uid=page.uid
+        folder.path=Path(path)
+        folder.current=index
+        editor.navigation_notice.hide()
+        editor.nav_timer.stop()
+        editor.nav_target_uid=None
+        self.reading_renderer.remember(key,pix,side)
+        self.refresh()
+        folder.reveal(index)
 
     def ensure_page_visible(self,uid):
         point=self.canvas.targets.get(uid)
@@ -17965,6 +18439,7 @@ class Window(QMainWindow):
             self.dual_import_batch=batch
             self.comparison.debounce.stop();self.comparison.stop_job();self.comparison.clear_marks()
             self.comparison.set_status('오른쪽 비교 파일 읽는 중…');self.comparison.update_bars()
+        if not initial:self.photo_folder.reset()
         self.imports.append(batch);self.next_import();return True
 
     def next_import(self):
@@ -17974,6 +18449,11 @@ class Window(QMainWindow):
             if batch['index'] >= len(batch['paths']):
                 if batch.get('initial'):self.clean_page_orders.add(tuple(batch['opened_order']))
                 self.imports.pop(0);self.finish_comparison_import(batch)
+                if (batch.get('initial') and not self.imports and not batch.get('preview_target')
+                        and len(batch['paths'])==1 and len(self.pages)==1 and not self.browse_containers
+                        and is_image_source(self.pages[0].path)
+                        and Path(batch['paths'][0]).suffix.lower() in IMAGE_EXTENSIONS):
+                    self.photo_folder.start(self.pages[0])
                 self.last_import_errors+=len(batch.get('errors',[]))
                 if batch.get('errors'):
                     errors=list(batch['errors'])
@@ -18308,6 +18788,7 @@ class Window(QMainWindow):
         self.open_layout_timer.stop();self.pending_open_layout=None
         if not replacing:self.book_drop_pending=False
         if not replacing:self.replacement_paths=None;self.replacement_navigation_mode=None;self.replacement_books=None
+        self.photo_folder.cancel_target()
         self.navigation_token+=1;self.navigation_request=None;self.navigation_backend.jobs.clear()
         self.invalidate_neighbor_names()
         editor=self.preview_dialog
@@ -18893,6 +19374,7 @@ class Window(QMainWindow):
         self.reading_renderer.cancel_prefetch();self.reading_renderer.cache.clear()
         self.image_engine=mode;self.settings.setValue('image_engine',mode)
         self.image_backend.engine_mode=mode;self.image_backend.reset()
+        if self.photo_folder.uid:self.photo_folder.rescan()
         self.preview_image_backend.engine_mode=mode;self.preview_image_backend.reset()
         for key in list(self.thumbs):
             if is_image_source(key[0]):self.thumbs.pop(key)
@@ -19110,6 +19592,7 @@ class Window(QMainWindow):
         self.locations.save_current();self.locations.timer.stop();self.pdf_search.shutdown()
         self.text_style_timer.stop();self.pending_text_style=None
         self.closing=True;self.replacement_paths=None;self.navigation_request=None
+        self.photo_folder.shutdown()
         self.reading_renderer.stop()
         if self.update_dialog is not None:self.update_dialog.close()
         self.import_progress.dismiss()
