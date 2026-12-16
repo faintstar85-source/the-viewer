@@ -37,7 +37,9 @@ jobs:
         run: python -m pip install PySide6==6.11.1 pypdf==6.10.0 pypdfium2==5.14.0 Pillow==12.2.0
       - name: Check page operations, native drag handlers and photo navigation
         run: python -m unittest discover -s tests -v
-      - name: Exercise the photo viewer with Qt and real worker processes
+      - name: Exercise the photo viewer with native Windows Qt and real worker processes
+        env:
+          QT_QPA_PLATFORM: windows
         run: python scripts/check_photo_navigation_ui.py --capture-grid
       - name: Save a synthetic photo grid for visual review on photo branches
         if: startsWith(github.ref, 'refs/heads/fix/photo-')

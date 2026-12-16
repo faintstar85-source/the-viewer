@@ -6,8 +6,10 @@ import pdf_page_dragger as v
 from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt,QSettings
 from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QFontDatabase
 from PIL import Image
 app=QApplication([]);app.setStyle('Fusion')
+print('Qt platform:',app.platformName(),'Korean fonts:',QFontDatabase.families(QFontDatabase.WritingSystem.Korean)[:6],flush=True)
 with tempfile.TemporaryDirectory() as folder:
     root=Path(folder).resolve();QSettings.setDefaultFormat(QSettings.Format.IniFormat)
     QSettings.setPath(QSettings.Format.IniFormat,QSettings.Scope.UserScope,str(root/'settings'))
@@ -18,7 +20,7 @@ with tempfile.TemporaryDirectory() as folder:
         p.write_bytes(b'invalid - must not be opened by photo navigation')
     (photos/'7').mkdir();Image.new('RGB',(16,16)).save(photos/'7'/'8.jpg')
     hashes={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in photos.iterdir() if p.is_file()}
-    window=v.Window(startup_pdf_count=1);window.show();errors=[]
+    window=v.Window(startup_pdf_count=1);window.resize(1200,760);window.show();errors=[]
     window.show_import_errors=lambda msgs:errors.extend(msgs)
     def wait(condition,label,seconds=20):
         end=time.monotonic()+seconds
